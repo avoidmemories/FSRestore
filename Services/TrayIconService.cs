@@ -5,9 +5,15 @@ using System.Windows.Interop;
 namespace FSRestore.Services;
 
 /// <summary>
-/// Tray icon via Shell_NotifyIcon + a hidden message-only window that
-/// receives tray callbacks. Replaces WinForms NotifyIcon so the app
-/// doesn't drag the whole System.Windows.Forms assembly into memory.
+/// Tray icon via Shell_NotifyIcon + two hidden windows:
+///  - a message-only window that receives tray click callbacks;
+///  - an invisible top-level window that receives broadcast system messages
+///    (message-only windows do NOT get broadcasts), in particular
+///    TaskbarCreated, which Explorer sends when the tray is rebuilt after a
+///    restart — at that point every tray icon is gone and each app must
+///    re-register its own.
+/// Replaces WinForms NotifyIcon so the app doesn't drag the whole
+/// System.Windows.Forms assembly into memory.
 /// </summary>
 public sealed class TrayIconService : IDisposable
 {
@@ -28,39 +34,78 @@ public sealed class TrayIconService : IDisposable
     private const int MenuOpen = 1;
     private const int MenuClose = 2;
 
-    private HwndSource? _msgWindow;
+    // WS_POPUP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, no WS_VISIBLE:
+    // invisible, absent from Alt+Tab and from the taskbar, but still a
+    // top-level window — so it receives Explorer's broadcast messages.
+    private const long WsPopup = 0x80000000;
+    private const long WsExToolWindow = 0x00000080;
+    private const long WsExNoActivate = 0x08000000;
+
+    private HwndSource? _msgWindow;   // message-only sink for tray callbacks
+    private HwndSource? _broadcastWindow; // invisible top-level sink for broadcasts
     private IntPtr _hwnd;
+    private IntPtr _broadcastHwnd;
     private bool _added;
     private readonly Action _onOpen;
     private readonly Action _onExit;
     private IntPtr _icon;
+    private string _tooltip = string.Empty;
+    private uint _taskbarCreatedMsg;
 
     public TrayIconService(string tooltip, Action onOpen, Action onExit)
     {
         _onOpen = onOpen;
         _onExit = onExit;
-        CreateMessageWindow(tooltip);
+        CreateWindows(tooltip);
     }
 
-    private void CreateMessageWindow(string tooltip)
+    private void CreateWindows(string tooltip)
     {
-        // Message-only window: invisible, just a WndProc sink.
-        var parameters = new HwndSourceParameters("FSRestore_TrayWindow")
+        _tooltip = tooltip;
+
+        // Message-only window: invisible sink for tray icon callbacks.
+        var msgParams = new HwndSourceParameters("FSRestore_TrayWindow")
         {
             Width = 0,
             Height = 0,
-            WindowStyle = unchecked((int)0x80000000), // WS_POPUP
+            WindowStyle = unchecked((int)WsPopup),
             ParentWindow = new IntPtr(-3), // HWND_MESSAGE
         };
-
-        _msgWindow = new HwndSource(parameters);
-        _msgWindow.AddHook(WndProc);
+        _msgWindow = new HwndSource(msgParams);
+        _msgWindow.AddHook(TrayWndProc);
         _hwnd = _msgWindow.Handle;
 
-        var ico = LoadIcon();
-        if (ico != IntPtr.Zero)
+        // Invisible top-level window. Message-only windows don't receive
+        // broadcasts, so TaskbarCreated must be collected here.
+        var broadcastParams = new HwndSourceParameters("FSRestore_BroadcastWindow")
         {
-            _icon = ico;
+            Width = 0,
+            Height = 0,
+            WindowStyle = unchecked((int)WsPopup),
+            ExtendedWindowStyle = (int)(WsExToolWindow | WsExNoActivate),
+        };
+        _broadcastWindow = new HwndSource(broadcastParams);
+        _broadcastWindow.AddHook(BroadcastWndProc);
+        _broadcastHwnd = _broadcastWindow.Handle;
+        // HwndSource shows the window by default; make sure it stays hidden.
+        ShowWindow(_broadcastHwnd, ShowWindowHide);
+
+        // Registered by Explorer and broadcast to all top-level windows when
+        // the taskbar (and with it every tray icon) is recreated.
+        _taskbarCreatedMsg = RegisterWindowMessage("TaskbarCreated");
+
+        AddIcon();
+    }
+
+    private void AddIcon()
+    {
+        if (_icon == IntPtr.Zero)
+        {
+            var ico = LoadIcon();
+            if (ico != IntPtr.Zero)
+            {
+                _icon = ico;
+            }
         }
 
         var data = new NOTIFYICONDATA
@@ -71,7 +116,7 @@ public sealed class TrayIconService : IDisposable
             uFlags = NifMessage | NifIcon | NifTip | NifShowTip,
             uCallbackMessage = WmTrayIcon,
             hIcon = _icon != IntPtr.Zero ? _icon : LoadSystemIcon(),
-            szTip = tooltip.Length > 127 ? tooltip[..127] : tooltip,
+            szTip = _tooltip.Length > 127 ? _tooltip[..127] : _tooltip,
             uVersion = 4,
         };
 
@@ -99,7 +144,8 @@ public sealed class TrayIconService : IDisposable
         return LoadIcon(IntPtr.Zero, new IntPtr(32512));
     }
 
-    private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    // Tray callbacks and menu commands arrive at the message-only window.
+    private IntPtr TrayWndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
         if (msg == WmTrayIcon)
         {
@@ -138,6 +184,21 @@ public sealed class TrayIconService : IDisposable
         else if (msg == WmDestroy)
         {
             RemoveIcon();
+            handled = true;
+        }
+
+        return IntPtr.Zero;
+    }
+
+    // Broadcasts arrive at the invisible top-level window.
+    private IntPtr BroadcastWndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (_taskbarCreatedMsg != 0 && msg == (int)_taskbarCreatedMsg)
+        {
+            // Explorer restarted: the tray was rebuilt and our icon is gone.
+            // Re-register once with the full current data — no retries.
+            _added = false;
+            AddIcon();
             handled = true;
         }
 
@@ -206,6 +267,7 @@ public sealed class TrayIconService : IDisposable
         {
             DestroyIcon(_icon);
         }
+        _broadcastWindow?.Dispose();
         _msgWindow?.Dispose();
     }
 
@@ -260,6 +322,14 @@ public sealed class TrayIconService : IDisposable
 
     [DllImport("user32.dll")]
     private static extern bool GetCursorPos(out POINT lpPoint);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint RegisterWindowMessage(string lpString);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    private const int ShowWindowHide = 0;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct POINT { public int X; public int Y; }
