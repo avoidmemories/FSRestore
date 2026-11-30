@@ -5,7 +5,7 @@ https://youtu.be/Jsb9qZlPKUY
 
 <p align="center">
   <a href="https://youtu.be/Jsb9qZlPKUY">
-    <img src="https://i.imgur.com/h8x2yUi.png" alt="Preview" width="600">
+    <img src="https://i.imgur.com/rIJyBb1.png" alt="Preview" width="600">
   </a>
 </p>
 
