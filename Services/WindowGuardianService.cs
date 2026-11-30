@@ -106,7 +106,7 @@ public sealed class WindowGuardianService : IDisposable
 
     public IReadOnlyList<OpenAppInfo> ListOpenApps()
     {
-        var seen = new Dictionary<string, (string? Path, string Friendly)>(StringComparer.OrdinalIgnoreCase);
+        var seen = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         EnumWindows((hWnd, _) =>
         {
             if (!IsWindowVisible(hWnd))
@@ -124,13 +124,12 @@ public sealed class WindowGuardianService : IDisposable
             GetWindowThreadProcessId(hWnd, out var pid);
             try
             {
-                var proc = Process.GetProcessById((int)pid);
+                using var proc = Process.GetProcessById((int)pid);
                 var name = proc.ProcessName;
-                if (!name.Equals(SelfProcessName, StringComparison.OrdinalIgnoreCase) && !seen.ContainsKey(name))
+                if (!name.Equals(SelfProcessName, StringComparison.OrdinalIgnoreCase))
                 {
-                    var path = TryGetProcessPath(proc, pid);
-                    var friendly = GetFriendlyName(name, path);
-                    seen[name] = (path, friendly);
+                    var title = GetWindowTitle(hWnd);
+                    seen.TryAdd(name, string.IsNullOrWhiteSpace(title) ? name : title);
                 }
             }
             catch
@@ -141,54 +140,20 @@ public sealed class WindowGuardianService : IDisposable
                 if (!string.IsNullOrWhiteSpace(title))
                 {
                     var key = $"pid:{pid}";
-                    if (!seen.ContainsKey(key))
-                    {
-                        seen[key] = (null, title);
-                    }
+                    seen.TryAdd(key, title);
                 }
             }
 
             return true;
         }, IntPtr.Zero);
 
-        return seen.Select(kv => new OpenAppInfo(kv.Key, kv.Value.Path, kv.Value.Friendly))
+        // The picker needs to appear immediately. Reading MainModule,
+        // FileVersionInfo and shell icons for every visible app can take
+        // hundreds of milliseconds, so those details are resolved lazily
+        // only after a process is actually added.
+        return seen.Select(entry => new OpenAppInfo(entry.Key, null, entry.Value))
             .OrderBy(x => x.DisplayName)
             .ToList();
-    }
-
-    private static string? TryGetProcessPath(Process proc, uint pid)
-    {
-        try
-        {
-            return proc.MainModule?.FileName;
-        }
-        catch
-        {
-            // Access denied for some processes — use QueryFullProcessImageName.
-            try
-            {
-                var handle = OpenProcess(0x1000, false, pid); // QUERY_LIMITED_INFORMATION
-                if (handle == IntPtr.Zero)
-                {
-                    return null;
-                }
-
-                try
-                {
-                    var buf = new char[1024];
-                    var len = (uint)buf.Length;
-                    return QueryFullProcessImageName(handle, 0, buf, ref len) ? new string(buf, 0, (int)len) : null;
-                }
-                finally
-                {
-                    CloseHandle(handle);
-                }
-            }
-            catch
-            {
-                return null;
-            }
-        }
     }
 
     private static string GetWindowTitle(IntPtr hWnd)
@@ -204,32 +169,6 @@ public sealed class WindowGuardianService : IDisposable
         return sb.ToString();
     }
 
-    private static string GetFriendlyName(string processName, string? path)
-    {
-        try
-        {
-            if (path is not null)
-            {
-                var info = FileVersionInfo.GetVersionInfo(path);
-                var desc = info.FileDescription;
-                if (!string.IsNullOrWhiteSpace(desc))
-                {
-                    return desc;
-                }
-
-                var product = info.ProductName;
-                if (!string.IsNullOrWhiteSpace(product))
-                {
-                    return product;
-                }
-            }
-        }
-        catch
-        {
-        }
-
-        return processName;
-    }
 
     // ---------- hooks ----------
 
@@ -370,23 +309,28 @@ public sealed class WindowGuardianService : IDisposable
 
         _gameWasForeground = gameNow;
 
+        // Enumerating top-level windows and looking up their processes is the
+        // expensive part of a tick. Take one snapshot and share it across the
+        // three checks below instead of walking the desktop repeatedly.
+        var targets = TargetWindows();
+
         // Only refresh the snapshot while the user is not gaming and the
         // grace period has passed — that is when window sizes reflect the
         // user's real intent. During a game session the snapshot is frozen.
         var recentGame = DateTime.UtcNow - _lastGameForegroundUtc < RecentGameGrace;
         if (!gameNow && !recentGame)
         {
-            RefreshTargetStates();
+            RefreshTargetStates(targets);
         }
 
-        TrackUserResize(TargetWindows());
+        TrackUserResize(targets);
 
-        RepairTargets();
+        RepairTargets(targets);
     }
 
     private void ArmRepair()
     {
-        RepairTargets();
+        RepairTargets(TargetWindows());
     }
 
     // Records the user's own window layout, outside a game session.
@@ -417,10 +361,8 @@ public sealed class WindowGuardianService : IDisposable
         }
     }
 
-    private void RefreshTargetStates()
+    private void RefreshTargetStates(IReadOnlyList<IntPtr> current)
     {
-        var current = TargetWindows();
-
         var dead = _targetWasFullscreen.Keys.Where(h => !current.Contains(h)).ToList();
         foreach (var h in dead)
         {
@@ -508,7 +450,7 @@ public sealed class WindowGuardianService : IDisposable
         return pa == pb && pa != 0;
     }
 
-    private void RepairTargets()
+    private void RepairTargets(IReadOnlyList<IntPtr> targets)
     {
         // While the left button is held the user is dragging or resizing a
         // window. Repairing now would fight the drag — the window would snap
@@ -518,14 +460,7 @@ public sealed class WindowGuardianService : IDisposable
             return;
         }
 
-        var targets = TargetWindows();
-
-        // Win+D / "show desktop" minimizes every top-level window. In that
-        // case do nothing — the user explicitly wants an empty desktop.
-        if (AllTopLevelMinimized())
-        {
-            return;
-        }
+        var desktopStateChecked = false;
 
         foreach (var hWnd in targets)
         {
@@ -587,6 +522,18 @@ public sealed class WindowGuardianService : IDisposable
             if (monitor == IntPtr.Zero || !GetMonitorInfo(monitor, ref info))
             {
                 continue;
+            }
+
+            // Win+D / "show desktop" minimizes every top-level window. This
+            // scan is only necessary when a real repair is about to happen,
+            // not on every 400 ms poll while all targets are already fine.
+            if (!desktopStateChecked)
+            {
+                desktopStateChecked = true;
+                if (AllTopLevelMinimized())
+                {
+                    return;
+                }
             }
 
             var w = info.rcWork.Right - info.rcWork.Left;
@@ -761,9 +708,6 @@ public sealed class WindowGuardianService : IDisposable
     private static bool IsLeftMouseButtonDown() => (GetAsyncKeyState(VkLButton) & 0x8000) != 0;
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowTextLength(IntPtr hWnd);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern bool QueryFullProcessImageName(IntPtr hProcess, uint dwFlags, char[] lpExeName, ref uint lpdwSize);
-    [DllImport("kernel32.dll")] private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
-    [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr hObject);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);

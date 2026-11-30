@@ -1,4 +1,7 @@
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -9,20 +12,26 @@ namespace FSRestore;
 
 public static class IconHelper
 {
-    private static readonly Dictionary<string, ImageSource?> Cache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, Lazy<Task<ImageSource?>>> Cache = new(StringComparer.OrdinalIgnoreCase);
 
-    public static ImageSource? GetIcon(string? processPath)
+    /// <summary>
+    /// Extracting an icon can touch the shell and the executable on disk. Do
+    /// it once, away from WPF's dispatcher, then reuse the frozen image.
+    /// </summary>
+    public static Task<ImageSource?> GetIconAsync(string? processPath)
     {
         if (string.IsNullOrWhiteSpace(processPath))
         {
-            return null;
+            return Task.FromResult<ImageSource?>(null);
         }
 
-        if (Cache.TryGetValue(processPath, out var cached))
-        {
-            return cached;
-        }
+        return Cache.GetOrAdd(processPath, path => new Lazy<Task<ImageSource?>>(
+            () => Task.Run(() => ExtractIcon(path)),
+            LazyThreadSafetyMode.ExecutionAndPublication)).Value;
+    }
 
+    private static ImageSource? ExtractIcon(string processPath)
+    {
         try
         {
             var large = new IntPtr[1];
@@ -35,15 +44,12 @@ public static class IconHelper
                 src.Freeze();
                 DestroyIcon(large[0]);
                 DestroyIcon(small[0]);
-                Cache[processPath] = src;
                 return src;
             }
         }
         catch
         {
         }
-
-        Cache[processPath] = null;
         return null;
     }
 

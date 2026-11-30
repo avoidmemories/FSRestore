@@ -7,6 +7,9 @@
     <!-- Minimize - -->
     <StreamGeometry x:Key="IconMinimize">M5 12 L19 12</StreamGeometry>
 
+    <!-- Maximize square -->
+    <StreamGeometry x:Key="IconMaximize">M6 6 H18 V18 H6 Z</StreamGeometry>
+
     <!-- Plus + -->
     <StreamGeometry x:Key="IconPlus">M12 5 L12 19 M5 12 L19 12</StreamGeometry>
 
@@ -15,4 +18,13 @@
 
     <!-- Empty list (box outline) -->
     <StreamGeometry x:Key="IconEmpty">M3 7 L12 3 L21 7 L21 17 L12 21 L3 17 Z M3 7 L12 11 M12 11 L21 7 M12 11 L12 21</StreamGeometry>
+
+    <!-- Refresh -->
+    <StreamGeometry x:Key="IconRefresh">M20 11 A8 8 0 0 0 6.35 5.35 L4 7.7 M4 4 V7.7 H7.7 M4 13 A8 8 0 0 0 17.65 18.65 L20 16.3 M20 20 V16.3 H16.3</StreamGeometry>
+
+    <!-- Folder / executable picker -->
+    <StreamGeometry x:Key="IconFolder">M3 7.5 V19 A2 2 0 0 0 5 21 H19 A2 2 0 0 0 21 19 V9.5 A2 2 0 0 0 19 7.5 H12 L10 5 H5 A2 2 0 0 0 3 7.5 Z</StreamGeometry>
+
+    <!-- Monitor -->
+    <StreamGeometry x:Key="IconMonitor">M4 4 H20 A2 2 0 0 1 22 6 V16 A2 2 0 0 1 20 18 H4 A2 2 0 0 1 2 16 V6 A2 2 0 0 1 4 4 Z M8 22 H16 M12 18 V22</StreamGeometry>
 </ResourceDictionary>

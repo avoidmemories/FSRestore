@@ -21,6 +21,8 @@ public partial class App : Application
     private TrayIconService? _tray;
     private MainWindow? _window;
     private bool _exiting;
+    private readonly object _settingsSaveGate = new();
+    private Task _pendingSettingsSave = Task.CompletedTask;
 
     internal SettingsStore Store { get; } = new();
     internal WindowGuardianService Guardian { get; } = new();
@@ -106,6 +108,32 @@ public partial class App : Application
 
     internal void SaveSettings() => Store.Save(Settings);
 
+    /// <summary>
+    /// Persists a snapshot off the UI thread. Repeated changes are serialized
+    /// in their original order, so a slow disk or antivirus scan never holds
+    /// up clicks, list updates, or dialog animations.
+    /// </summary>
+    internal void SaveSettingsAsync()
+    {
+        var snapshot = new AppSettings
+        {
+            Enabled = Settings.Enabled,
+            RunAtStartup = Settings.RunAtStartup,
+            GameProcesses = [.. Settings.GameProcesses],
+            TargetProcesses = [.. Settings.TargetProcesses],
+            KnownProcessPaths = new Dictionary<string, string>(Settings.KnownProcessPaths, StringComparer.OrdinalIgnoreCase),
+        };
+
+        lock (_settingsSaveGate)
+        {
+            _pendingSettingsSave = _pendingSettingsSave.ContinueWith(
+                _ => Store.Save(snapshot),
+                CancellationToken.None,
+                TaskContinuationOptions.None,
+                TaskScheduler.Default);
+        }
+    }
+
     internal void ApplyGuardian() =>
         Guardian.Configure(Settings.GameProcesses, Settings.TargetProcesses, Settings.Enabled);
 
@@ -120,6 +148,18 @@ public partial class App : Application
     internal void ExitApp()
     {
         _exiting = true;
+        Task pendingSave;
+        lock (_settingsSaveGate)
+        {
+            pendingSave = _pendingSettingsSave;
+        }
+        try
+        {
+            pendingSave.Wait(TimeSpan.FromSeconds(1));
+        }
+        catch
+        {
+        }
         SaveSettings();
         _tray?.Dispose();
         _tray = null;

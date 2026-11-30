@@ -2,17 +2,17 @@
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
 
     <!-- Window -->
-    <SolidColorBrush x:Key="WindowBackground" Color="#0F1012"/>
+    <SolidColorBrush x:Key="WindowBackground" Color="#000000"/>
 
     <!-- Surfaces -->
-    <SolidColorBrush x:Key="SurfaceBackground" Color="#17181B"/>
-    <SolidColorBrush x:Key="SurfaceRaised" Color="#1E2024"/>
-    <SolidColorBrush x:Key="SurfaceHover" Color="#26282D"/>
-    <SolidColorBrush x:Key="SurfacePressed" Color="#2E3137"/>
+    <SolidColorBrush x:Key="SurfaceBackground" Color="#0D0D0D"/>
+    <SolidColorBrush x:Key="SurfaceRaised" Color="#111111"/>
+    <SolidColorBrush x:Key="SurfaceHover" Color="#1A1A1A"/>
+    <SolidColorBrush x:Key="SurfacePressed" Color="#262626"/>
 
     <!-- Borders -->
-    <SolidColorBrush x:Key="BorderSubtle" Color="#25272C"/>
-    <SolidColorBrush x:Key="BorderStrong" Color="#34373E"/>
+    <SolidColorBrush x:Key="BorderSubtle" Color="#262626"/>
+    <SolidColorBrush x:Key="BorderStrong" Color="#404040"/>
 
     <!-- Text -->
     <SolidColorBrush x:Key="TextPrimary" Color="#F5F6F7"/>
@@ -34,5 +34,5 @@
     <SolidColorBrush x:Key="DangerSubtle" Color="#2E1A1B"/>
 
     <!-- Overlay -->
-    <SolidColorBrush x:Key="Overlay" Color="#B3000000"/>
+    <SolidColorBrush x:Key="Overlay" Color="#A6000000"/>
 </ResourceDictionary>

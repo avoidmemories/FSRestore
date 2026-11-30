@@ -13,13 +13,10 @@
     <ApplicationIcon>FS.ico</ApplicationIcon>
     <AssemblyTitle>FSRestore</AssemblyTitle>
     <Product>FSRestore</Product>
+    <Company>avoidmemories</Company>
     <Description>Restores fullscreen apps after a game minimizes</Description>
     <Version>1.0.0</Version>
   </PropertyGroup>
-
-  <ItemGroup>
-    <Content Include="FS.png" CopyToOutputDirectory="PreserveNewest" />
-  </ItemGroup>
 
   <ItemGroup>
     <!-- Font embedded as a resource so the app never depends on fonts
