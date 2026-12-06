@@ -1,4 +1,5 @@
 using FSRestore.Models;
+using Microsoft.Win32;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -37,7 +38,7 @@ public sealed class WindowGuardianService : IDisposable
     // How long after the game loses foreground we still treat a shrunken
     // window as "the game did this" rather than a deliberate user resize.
     // Keep it short — anything longer fights manual window resizing.
-    private static readonly TimeSpan RecentGameGrace = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan RecentGameGrace = TimeSpan.FromSeconds(5);
 
     private const uint EventSystemForeground = 0x0003;
     private const uint EventSystemMinimizeStart = 0x0016;
@@ -46,6 +47,7 @@ public sealed class WindowGuardianService : IDisposable
     private const uint EventSystemDesktopSwitch = 0x0020;
     private const uint EventObjectLocationChange = 0x800B;
     private const uint EventObjectShow = 0x8002;
+    private const uint EventObjectDestroy = 0x8001;
 
     // Fired by the shell only for user-initiated move/size drags — the most
     // reliable signal that the user, not a game, changed a window's geometry.
@@ -55,12 +57,19 @@ public sealed class WindowGuardianService : IDisposable
     private readonly WinEventDelegate _eventProc;
     private readonly List<IntPtr> _hooks = [];
     private readonly DispatcherTimer _poll;
+    private readonly DispatcherTimer _eventRepair;
 
     // Snapshot of which target windows covered their work area, captured
     // while the user is NOT gaming. Frozen for the whole game session and the
     // short grace period after it, so the repair restores exactly the windows
     // that were fullscreen before the game — never one the user keeps windowed.
     private readonly Dictionary<IntPtr, bool> _targetWasFullscreen = new();
+
+    // The geometry captured before a game session begins. This deliberately
+    // does not come from GetMonitorInfo during recovery: NVIDIA mode switches
+    // can briefly make that API report the game's smaller desktop even after
+    // Windows has brought the real desktop back.
+    private readonly Dictionary<IntPtr, RECT> _targetRestoreRects = new();
 
     // Windows the user resized by hand — never auto-restored until they are
     // fullscreen again. Also the rect snapshot used to detect that drag.
@@ -70,8 +79,10 @@ public sealed class WindowGuardianService : IDisposable
     private HashSet<string> _gameProcesses = new(StringComparer.OrdinalIgnoreCase);
     private HashSet<string> _targetProcesses = new(StringComparer.OrdinalIgnoreCase);
     private bool _enabled;
+    private RecoveryMethod _recoveryMethod = RecoveryMethod.Stable;
     private bool _gameWasForeground;
     private DateTime _lastGameForegroundUtc = DateTime.MinValue;
+    private int _eventRepairAttempts;
     
     public string SelfProcessName { get; } = Process.GetCurrentProcess().ProcessName;
 
@@ -80,25 +91,46 @@ public sealed class WindowGuardianService : IDisposable
         _eventProc = OnWinEvent;
         _poll = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(400) };
         _poll.Tick += (_, _) => PollTick();
+        _eventRepair = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
+        _eventRepair.Tick += (_, _) => EventRepairTick();
+        SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
     }
 
-    public void Configure(IEnumerable<string> gameProcesses, IEnumerable<string> targetProcesses, bool enabled)
+    public void Configure(IEnumerable<string> gameProcesses, IEnumerable<string> targetProcesses, bool enabled, RecoveryMethod recoveryMethod)
     {
         _gameProcesses = gameProcesses.ToHashSet(StringComparer.OrdinalIgnoreCase);
         _targetProcesses = targetProcesses.ToHashSet(StringComparer.OrdinalIgnoreCase);
         _enabled = enabled && _targetProcesses.Count > 0;
+        _recoveryMethod = recoveryMethod;
 
         if (_enabled)
         {
             EnsureHooks();
-            _poll.Start();
+            _eventRepair.Stop();
             _gameWasForeground = AnyGameForeground();
+            // Capture the desktop layout immediately. Without this, launching
+            // a game during the first 400 ms after FSRestore starts could miss
+            // the only correct pre-game geometry.
+            if (!_gameWasForeground)
+            {
+                RefreshTargetStates(TargetWindows());
+            }
+            if (_recoveryMethod == RecoveryMethod.EventDriven)
+            {
+                _poll.Stop();
+            }
+            else
+            {
+                _poll.Start();
+            }
         }
         else
         {
             RemoveHooks();
             _poll.Stop();
+            _eventRepair.Stop();
             _targetWasFullscreen.Clear();
+            _targetRestoreRects.Clear();
         }
     }
 
@@ -186,6 +218,7 @@ public sealed class WindowGuardianService : IDisposable
             [EventSystemSwitchEnd, EventSystemSwitchEnd],
             [EventSystemDesktopSwitch, EventSystemDesktopSwitch],
             [EventObjectShow, EventObjectShow],
+            [EventObjectDestroy, EventObjectDestroy],
             [EventObjectLocationChange, EventObjectLocationChange],
             [EventSystemMoveSizeStart, EventSystemMoveSizeEnd],
         ];
@@ -235,6 +268,18 @@ public sealed class WindowGuardianService : IDisposable
                 // latch is cleared by the next status refresh; otherwise it
                 // stays latched and we leave the window alone.
                 break;
+            case EventSystemMinimizeStart:
+            case EventObjectDestroy:
+                // A game can disappear without a conventional Alt+Tab (for
+                // example through its own minimize command or a crash). The
+                // foreground event normally follows, but arm the event-driven
+                // mode here as well so it has a deterministic fallback.
+                if (hWnd != IntPtr.Zero && IsProcess(hWnd, _gameProcesses))
+                {
+                    _lastGameForegroundUtc = DateTime.UtcNow;
+                    ScheduleEventRepair(immediate: true);
+                }
+                break;
             case EventObjectLocationChange:
             case EventObjectShow:
             case EventSystemMinimizeEnd:
@@ -252,7 +297,7 @@ public sealed class WindowGuardianService : IDisposable
 
                     if (recentGame)
                     {
-                        ArmRepair();
+                        RequestRepairAfterGameEvent();
                     }
                 }
                 break;
@@ -278,7 +323,7 @@ public sealed class WindowGuardianService : IDisposable
             var recentGame = DateTime.UtcNow - _lastGameForegroundUtc < RecentGameGrace;
             if (recentGame)
             {
-                ArmRepair();
+                RequestRepairAfterGameEvent(immediate: true);
             }
 
             // Focus is on a real (non-game) window now — safe to re-read the
@@ -296,7 +341,7 @@ public sealed class WindowGuardianService : IDisposable
 
     private void PollTick()
     {
-        if (!_enabled)
+        if (!_enabled || _recoveryMethod == RecoveryMethod.EventDriven)
         {
             return;
         }
@@ -328,17 +373,89 @@ public sealed class WindowGuardianService : IDisposable
         RepairTargets(targets);
     }
 
+    private void RequestRepairAfterGameEvent(bool immediate = false)
+    {
+        if (_recoveryMethod == RecoveryMethod.EventDriven)
+        {
+            ScheduleEventRepair(immediate);
+        }
+        else
+        {
+            ArmRepair();
+        }
+    }
+
+    private void ScheduleEventRepair(bool immediate = false)
+    {
+        if (!_enabled || _recoveryMethod != RecoveryMethod.EventDriven)
+        {
+            return;
+        }
+
+        // A driver produces several location/display events during one mode
+        // switch. Do not restart the delay for each event: that was making a
+        // quick foreground change look like a 1–2 second wait.
+        if (!_eventRepair.IsEnabled)
+        {
+            _eventRepairAttempts = 0;
+            _eventRepair.Start();
+        }
+
+        if (immediate)
+        {
+            _poll.Dispatcher.BeginInvoke(DispatcherPriority.Send,
+                new Action(RepairEventTargetsImmediately));
+        }
+    }
+
+    private void RepairEventTargetsImmediately()
+    {
+        if (_enabled && _recoveryMethod == RecoveryMethod.EventDriven && !AnyGameForeground())
+        {
+            RepairTargets(TargetWindows());
+        }
+    }
+
+    private void EventRepairTick()
+    {
+        if (!_enabled || _recoveryMethod != RecoveryMethod.EventDriven || AnyGameForeground())
+        {
+            _eventRepair.Stop();
+            return;
+        }
+
+        RepairTargets(TargetWindows());
+
+        // Bounded retries are only for the driver's asynchronous display-mode
+        // transition. There is no timer while the desktop is idle.
+        if (++_eventRepairAttempts >= 12
+            || DateTime.UtcNow - _lastGameForegroundUtc >= RecentGameGrace)
+        {
+            _eventRepair.Stop();
+        }
+    }
+
+    private void OnDisplaySettingsChanged(object? sender, EventArgs args)
+    {
+        if (!_enabled || _recoveryMethod != RecoveryMethod.EventDriven
+            || DateTime.UtcNow - _lastGameForegroundUtc >= RecentGameGrace)
+        {
+            return;
+        }
+
+        _poll.Dispatcher.BeginInvoke(DispatcherPriority.Send,
+            new Action(() => ScheduleEventRepair(immediate: true)));
+    }
+
     private void ArmRepair()
     {
         RepairTargets(TargetWindows());
     }
 
-    // Records the user's own window layout, outside a game session.
-    // Promotion to "fullscreen" happens only when a window genuinely covers
-    // its work area — a small window is never assumed to be broken.
-    // Demotion happens only when Windows has cleared WS_MAXIMIZE, i.e. the
-    // user really put the window into windowed mode; a window the game just
-    // shrank keeps its state so slow-to-recover apps are not dropped.
+    // Records the user's own window layout, outside a game session. Some
+    // Chromium-based apps (Opera GX included) can cover the work area without
+    // carrying WS_MAXIMIZE, especially after a mode switch. Geometry is the
+    // reliable fullscreen signal; a small window is never promoted.
     private void UpdateTargetState(IntPtr hWnd)
     {
         if (!IsProcess(hWnd, _targetProcesses) || IsIconic(hWnd))
@@ -346,18 +463,26 @@ public sealed class WindowGuardianService : IDisposable
             return;
         }
 
-        if (IsZoomed(hWnd) && CoversWorkArea(hWnd))
+        if (CoversWorkArea(hWnd))
         {
             _targetWasFullscreen[hWnd] = true;
             _userResized.Remove(hWnd);
+            if (_recoveryMethod == RecoveryMethod.Snapshot)
+            {
+                RememberRestoreRect(hWnd);
+            }
             return;
         }
 
-        // Not covering the work area and not zoomed means the user moved it
-        // into real windowed mode — drop it from the repair set.
+        // Away from a game transition, a small restored window is an explicit
+        // user choice, so drop it from the repair set.
         if (!IsZoomed(hWnd))
         {
             _targetWasFullscreen[hWnd] = false;
+            if (_recoveryMethod == RecoveryMethod.Snapshot)
+            {
+                _targetRestoreRects.Remove(hWnd);
+            }
         }
     }
 
@@ -367,6 +492,10 @@ public sealed class WindowGuardianService : IDisposable
         foreach (var h in dead)
         {
             _targetWasFullscreen.Remove(h);
+            if (_recoveryMethod == RecoveryMethod.Snapshot)
+            {
+                _targetRestoreRects.Remove(h);
+            }
             _userResized.Remove(h);
             _lastRects.Remove(h);
         }
@@ -378,25 +507,27 @@ public sealed class WindowGuardianService : IDisposable
                 continue;
             }
 
-            if (IsZoomed(h) && CoversWorkArea(h))
+            if (CoversWorkArea(h))
             {
                 _targetWasFullscreen[h] = true;
                 _userResized.Remove(h);
+                if (_recoveryMethod == RecoveryMethod.Snapshot)
+                {
+                    RememberRestoreRect(h);
+                }
                 continue;
             }
 
-            // Not covering the work area. Demote only when Windows has cleared
-            // WS_MAXIMIZE — that means the user deliberately moved the window
-            // into windowed mode. A window that is still zoomed but small was
-            // shrunk by the game, so it keeps its place in the repair set and
-            // slow-to-recover apps (Spotify) are not dropped.
-            //
-            // Windows are never PROMOTED here: nothing is treated as broken
-            // just for being small, so a window the user keeps in windowed
-            // mode is left alone even if it carries the maximize style.
+            // No game is active here, so a small window is a deliberate
+            // windowed state. During a game session this routine is skipped,
+            // preserving the fullscreen snapshot for repair.
             if (!IsZoomed(h))
             {
                 _targetWasFullscreen[h] = false;
+                if (_recoveryMethod == RecoveryMethod.Snapshot)
+                {
+                    _targetRestoreRects.Remove(h);
+                }
             }
         }
     }
@@ -461,6 +592,9 @@ public sealed class WindowGuardianService : IDisposable
         }
 
         var desktopStateChecked = false;
+        var gameTransitionActive = AnyGameForeground()
+            || DateTime.UtcNow - _lastGameForegroundUtc < RecentGameGrace;
+        var useSnapshot = _recoveryMethod == RecoveryMethod.Snapshot;
 
         foreach (var hWnd in targets)
         {
@@ -469,38 +603,68 @@ public sealed class WindowGuardianService : IDisposable
                 continue;
             }
 
-            // A genuinely maximized window that covers its work area is
-            // fullscreen right now. Both conditions matter: size alone is not
-            // enough, because a window the user stretched to screen size by
-            // hand is still a windowed window. Release the "user resized"
-            // latch here too — this runs during a game session as well, so
-            // maximizing a window and jumping straight into a game registers.
-            if (IsZoomed(hWnd) && CoversWorkArea(hWnd))
+            if (!GetWindowRect(hWnd, out var currentRect))
+            {
+                continue;
+            }
+
+            var restoreRect = default(RECT);
+            var hasRestoreRect = useSnapshot && _targetRestoreRects.TryGetValue(hWnd, out restoreRect);
+            var differsFromSavedLayout = hasRestoreRect && !RectsMatch(currentRect, restoreRect);
+
+            // During a game transition a target may still cover the temporary
+            // game-sized work area. Its pre-game rect is the authoritative
+            // reference in that case; do not treat the temporary coverage as
+            // proof that it was restored correctly.
+            if (CoversWorkArea(hWnd) && (!useSnapshot || !gameTransitionActive || !differsFromSavedLayout))
             {
                 _targetWasFullscreen[hWnd] = true;
                 _userResized.Remove(hWnd);
                 continue;
             }
 
-            // The snapshot is the only source of truth for what to restore:
-            // a window the user keeps in windowed mode was never marked
-            // fullscreen, so it is left untouched.
             var wasFullscreen = _targetWasFullscreen.TryGetValue(hWnd, out var was) && was;
+            wasFullscreen |= hasRestoreRect;
+            // This is the exact damaged state produced by a resolution
+            // switch: Windows still says "maximized", but the window no
+            // longer covers the monitor. Recognize it even after FSRestore
+            // was restarted and therefore has no earlier snapshot.
+            if (useSnapshot && !wasFullscreen && IsZoomed(hWnd))
+            {
+                // A fresh launch can encounter an already damaged maximized
+                // window. WINDOWPLACEMENT keeps the last normal desktop rect;
+                // only accept it when it is materially larger than the current
+                // one, so a normal maximized app is never promoted by chance.
+                if (useSnapshot && TryGetLargerNormalRect(hWnd, currentRect, out var normalRect))
+                {
+                    restoreRect = normalRect;
+                    hasRestoreRect = true;
+                    wasFullscreen = true;
+                    _targetRestoreRects[hWnd] = normalRect;
+                }
+                else if (!CoversWorkArea(hWnd))
+                {
+                    wasFullscreen = true;
+                }
+
+                if (wasFullscreen)
+                {
+                    _targetWasFullscreen[hWnd] = true;
+                }
+            }
+
+            // A normal, windowed target is never touched unless it was seen
+            // fullscreen before the game transition.
             if (!wasFullscreen)
             {
                 continue;
             }
 
-            // The broken state this app fixes always carries WS_MAXIMIZE:
-            // the game shrank the rect but left the maximize style in place.
-            // No maximize style means the window is genuinely windowed — the
-            // user un-maximized it (double-click on the caption, Win+Arrow,
-            // window menu) — so drop it right away and leave it alone.
-            //
-            // This check must NOT wait for the post-game grace period:
-            // un-maximizing briefly after a game is exactly when the user
-            // acts, and the grace period suppresses the snapshot refresh.
-            if (!IsZoomed(hWnd))
+            // Outside the transition period, a small non-maximized window is
+            // a manual restore. Directly after a game loses focus, however,
+            // Chromium can clear WS_MAXIMIZE itself; keep the snapshot and
+            // repair it unless user-resize tracking says otherwise.
+            if (!IsZoomed(hWnd) && !gameTransitionActive)
             {
                 _targetWasFullscreen[hWnd] = false;
                 _userResized.Remove(hWnd);
@@ -517,13 +681,6 @@ public sealed class WindowGuardianService : IDisposable
 
             // Fix instantly via SetWindowPos — no SW_MAXIMIZE animation.
             // NOZORDER/NOACTIVATE keep the window in place and unfocused.
-            var monitor = MonitorFromWindow(hWnd, MonitorDefaultToNearest);
-            var info = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
-            if (monitor == IntPtr.Zero || !GetMonitorInfo(monitor, ref info))
-            {
-                continue;
-            }
-
             // Win+D / "show desktop" minimizes every top-level window. This
             // scan is only necessary when a real repair is about to happen,
             // not on every 400 ms poll while all targets are already fine.
@@ -536,17 +693,69 @@ public sealed class WindowGuardianService : IDisposable
                 }
             }
 
-            var w = info.rcWork.Right - info.rcWork.Left;
-            var h = info.rcWork.Bottom - info.rcWork.Top;
+            // Prefer the exact pre-game geometry. It remains valid even while
+            // the display driver is still reporting the game's temporary mode.
+            // The monitor work area is only a fallback for targets observed
+            // after the game had already started.
+            var destination = useSnapshot && hasRestoreRect
+                ? restoreRect
+                : GetCurrentWorkArea(hWnd);
+            if (destination is null)
+            {
+                continue;
+            }
+
+            var rect = destination.Value;
             SetWindowPos(
                 hWnd,
                 IntPtr.Zero,
-                info.rcWork.Left,
-                info.rcWork.Top,
-                w,
-                h,
+                rect.Left,
+                rect.Top,
+                rect.Right - rect.Left,
+                rect.Bottom - rect.Top,
                 SwpNoZOrder | SwpNoActivate | SwpNoOwnerZOrder | SwpNoSendChanging);
         }
+    }
+
+    private void RememberRestoreRect(IntPtr hWnd)
+    {
+        if (GetWindowRect(hWnd, out var rect))
+        {
+            _targetRestoreRects[hWnd] = rect;
+        }
+    }
+
+    private static bool RectsMatch(RECT first, RECT second)
+    {
+        const int tolerance = 12;
+        return Math.Abs(first.Left - second.Left) <= tolerance
+            && Math.Abs(first.Top - second.Top) <= tolerance
+            && Math.Abs(first.Right - second.Right) <= tolerance
+            && Math.Abs(first.Bottom - second.Bottom) <= tolerance;
+    }
+
+    private static bool TryGetLargerNormalRect(IntPtr hWnd, RECT current, out RECT normal)
+    {
+        normal = default;
+        var placement = new WINDOWPLACEMENT { length = Marshal.SizeOf<WINDOWPLACEMENT>() };
+        if (!GetWindowPlacement(hWnd, ref placement))
+        {
+            return false;
+        }
+
+        normal = placement.rcNormalPosition;
+        var currentWidth = Math.Max(1, current.Right - current.Left);
+        var currentHeight = Math.Max(1, current.Bottom - current.Top);
+        var normalWidth = normal.Right - normal.Left;
+        var normalHeight = normal.Bottom - normal.Top;
+        return normalWidth > currentWidth * 1.25 && normalHeight > currentHeight * 1.25;
+    }
+
+    private static RECT? GetCurrentWorkArea(IntPtr hWnd)
+    {
+        var monitor = MonitorFromWindow(hWnd, MonitorDefaultToNearest);
+        var info = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
+        return monitor != IntPtr.Zero && GetMonitorInfo(monitor, ref info) ? info.rcWork : null;
     }
 
     /// <summary>
@@ -656,6 +865,8 @@ public sealed class WindowGuardianService : IDisposable
     public void Dispose()
     {
         _poll.Stop();
+        _eventRepair.Stop();
+        SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
         RemoveHooks();
     }
 
@@ -680,6 +891,17 @@ public sealed class WindowGuardianService : IDisposable
         public RECT rcMonitor;
         public RECT rcWork;
         public uint dwFlags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WINDOWPLACEMENT
+    {
+        public int length;
+        public int flags;
+        public int showCmd;
+        public POINT ptMinPosition;
+        public POINT ptMaxPosition;
+        public RECT rcNormalPosition;
     }
 
     [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
@@ -715,6 +937,7 @@ public sealed class WindowGuardianService : IDisposable
     [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] private static extern long GetWindowLongPtr64(IntPtr hWnd, int nIndex);
     private static long GetWindowLong(IntPtr hWnd, int nIndex) => IntPtr.Size == 8 ? GetWindowLongPtr64(hWnd, nIndex) : GetWindowLong32(hWnd, nIndex);
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+    [DllImport("user32.dll")] private static extern bool GetWindowPlacement(IntPtr hWnd, ref WINDOWPLACEMENT lpwndpl);
     [DllImport("user32.dll")] private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
     [DllImport("user32.dll")] private static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr hmodWinEventProc, WinEventDelegate lpfnWinEventProc, uint idProcess, uint idThread, uint dwFlags);

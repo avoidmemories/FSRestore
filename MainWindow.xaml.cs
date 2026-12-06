@@ -32,6 +32,7 @@ public partial class MainWindow : Window
     private IReadOnlyList<OpenAppInfo> _pickerApps = Array.Empty<OpenAppInfo>();
     private readonly Dictionary<string, string> _displayNames = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _metadataRequests = new(StringComparer.OrdinalIgnoreCase);
+    private readonly DispatcherTimer _recoveryPopupCloseTimer;
     private int _pickerRequestId;
 
     // Which list the picker is filling right now
@@ -43,12 +44,22 @@ public partial class MainWindow : Window
     {
         _app = app;
         InitializeComponent();
+        _recoveryPopupCloseTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        _recoveryPopupCloseTimer.Tick += (_, _) =>
+        {
+            _recoveryPopupCloseTimer.Stop();
+            if (!RecoveryFlyoutBorder.IsMouseOver && !RecoverySettingsButton.IsMouseOver)
+            {
+                SetRecoveryFlyoutOpen(false);
+            }
+        };
         StartupToggle.IsChecked = StartupService.IsEnabled();
 
         Loaded += (_, _) =>
         {
             ApplyDwmRounding();
             UpdateStatus();
+            UpdateRecoveryMethod();
             RenderLists();
             _ready = true;
         };
@@ -134,6 +145,81 @@ public partial class MainWindow : Window
         _settings.RunAtStartup = StartupToggle.IsChecked == true;
         StartupService.SetEnabled(_settings.RunAtStartup);
         _app.SaveSettingsAsync();
+    }
+
+    private void RecoverySettings_Click(object sender, RoutedEventArgs e)
+    {
+        SetRecoveryFlyoutOpen(RecoveryFlyoutBorder.Visibility != Visibility.Visible);
+    }
+
+    private void Window_PreviewMouseDown(object sender, MouseButtonEventArgs e)
+    {
+        if (RecoveryFlyoutBorder.Visibility != Visibility.Visible
+            || IsDescendantOf(e.OriginalSource as DependencyObject, RecoveryFlyoutBorder)
+            || IsDescendantOf(e.OriginalSource as DependencyObject, RecoverySettingsButton))
+        {
+            return;
+        }
+
+        SetRecoveryFlyoutOpen(false);
+    }
+
+    private void SetRecoveryFlyoutOpen(bool isOpen)
+    {
+        _recoveryPopupCloseTimer.Stop();
+        RecoveryFlyoutBorder.Visibility = isOpen ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private static bool IsDescendantOf(DependencyObject? element, DependencyObject ancestor)
+    {
+        while (element is not null)
+        {
+            if (ReferenceEquals(element, ancestor))
+            {
+                return true;
+            }
+
+            element = element switch
+            {
+                Visual or System.Windows.Media.Media3D.Visual3D => VisualTreeHelper.GetParent(element),
+                _ => LogicalTreeHelper.GetParent(element),
+            };
+        }
+
+        return false;
+    }
+
+    private void RecoveryMethod_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: string value }
+            || !Enum.TryParse<RecoveryMethod>(value, out var method))
+        {
+            return;
+        }
+
+        _settings.RecoveryMethod = method;
+        _app.SaveSettingsAsync();
+        Apply();
+        UpdateRecoveryMethod();
+        SetRecoveryFlyoutOpen(false);
+    }
+
+    private void RecoveryFlyout_MouseEnter(object sender, MouseEventArgs e) => _recoveryPopupCloseTimer.Stop();
+
+    private void RecoveryFlyout_MouseLeave(object sender, MouseEventArgs e)
+    {
+        _recoveryPopupCloseTimer.Stop();
+        _recoveryPopupCloseTimer.Start();
+    }
+
+    private void UpdateRecoveryMethod()
+    {
+        StableMethodCheck.Visibility = _settings.RecoveryMethod == RecoveryMethod.Stable
+            ? Visibility.Visible : Visibility.Collapsed;
+        SnapshotMethodCheck.Visibility = _settings.RecoveryMethod == RecoveryMethod.Snapshot
+            ? Visibility.Visible : Visibility.Collapsed;
+        EventMethodCheck.Visibility = _settings.RecoveryMethod == RecoveryMethod.EventDriven
+            ? Visibility.Visible : Visibility.Collapsed;
     }
 
     // ---------- dialog (in-window overlay) ----------
@@ -556,10 +642,10 @@ public partial class MainWindow : Window
             remove.IsHitTestVisible = false;
         };
 
-        if (processPath is not null)
-        {
-            QueueProcessMetadata(name, processPath);
-        }
+        // An older entry can lack a cached path (or the executable can have
+        // moved). Resolve it in the background so every visible app has a
+        // chance to receive its real icon.
+        QueueProcessMetadata(name, processPath);
 
         return item;
     }

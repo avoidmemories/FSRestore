@@ -5,17 +5,19 @@
         WindowStartupLocation="CenterScreen" WindowStyle="SingleBorderWindow" ResizeMode="CanResize"
         Background="{DynamicResource WindowBackground}" FontFamily="Segoe UI"
         TextOptions.TextFormattingMode="Ideal" TextOptions.TextHintingMode="Fixed"
-        TextOptions.TextRenderingMode="ClearType" UseLayoutRounding="True" SnapsToDevicePixels="True" KeyDown="Window_KeyDown">
+        TextOptions.TextRenderingMode="ClearType" UseLayoutRounding="True" SnapsToDevicePixels="True" KeyDown="Window_KeyDown" PreviewMouseDown="Window_PreviewMouseDown">
     <!-- The title bar is native: exactly the same Windows 11 frame approach as VCompress. -->
     <Grid Background="{DynamicResource WindowBackground}">
         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-        <StackPanel Grid.Row="0" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,12,18,8">
-            <TextBlock Text="Run at startup" Foreground="{DynamicResource TextSecondary}" FontSize="12" VerticalAlignment="Center" Margin="0,0,8,0"/>
-            <ToggleButton x:Name="StartupToggle" Style="{DynamicResource Switch}" Click="StartupToggle_Click" VerticalAlignment="Center" Focusable="False"/>
-            <Border Width="1" Height="18" Background="{DynamicResource BorderSubtle}" Margin="16,0"/>
-            <TextBlock x:Name="GuardianStateLabel" Width="60" Text="Enabled" TextAlignment="Right" Foreground="{DynamicResource TextSecondary}" FontSize="12" VerticalAlignment="Center" Margin="0,0,8,0"/>
-            <ToggleButton x:Name="GuardianToggle" Style="{DynamicResource Switch}" Click="GuardianToggle_Click" VerticalAlignment="Center" Focusable="False"/>
-        </StackPanel>
+        <Grid Grid.Row="0" Margin="18,12,18,8">
+            <Button x:Name="RecoverySettingsButton" Style="{DynamicResource IconButton}" Click="RecoverySettings_Click" HorizontalAlignment="Left" VerticalAlignment="Center" ToolTip="Restore method" ToolTipService.InitialShowDelay="650" ToolTipService.BetweenShowDelay="0" Focusable="False" FocusVisualStyle="{x:Null}" MouseEnter="RecoveryFlyout_MouseEnter" MouseLeave="RecoveryFlyout_MouseLeave">
+                <Path Data="{StaticResource IconSettings}" Style="{DynamicResource IconGlyph}" Width="17" Height="17"/>
+            </Button>
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                <TextBlock x:Name="GuardianStateLabel" Width="60" Text="Enabled" TextAlignment="Right" Foreground="{DynamicResource TextSecondary}" FontSize="12" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                <ToggleButton x:Name="GuardianToggle" Style="{DynamicResource Switch}" Click="GuardianToggle_Click" VerticalAlignment="Center" Focusable="False"/>
+            </StackPanel>
+        </Grid>
         <Grid Grid.Row="1" Margin="18,0,18,16">
             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
             <Border Grid.Column="0" Background="{DynamicResource SurfaceBackground}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="9" Padding="16">
@@ -29,6 +31,37 @@
                     <Grid Margin="0,0,0,12"><TextBlock Text="Apps to restore" Foreground="{DynamicResource TextPrimary}" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Center"/><Button Style="{DynamicResource PrimaryButton}" Content="Add app" Click="AddTarget_Click" HorizontalAlignment="Right" Height="32" Padding="14,0" FontSize="12"/></Grid>
                     <Grid Grid.Row="1"><ListBox x:Name="AppsList" Background="Transparent" BorderThickness="0" ScrollViewer.VerticalScrollBarVisibility="Auto" ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.CanContentScroll="True" VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling"><ListBox.Resources><Style TargetType="ScrollBar" BasedOn="{StaticResource SlimScrollBar}"/></ListBox.Resources><ListBox.ItemContainerStyle><Style TargetType="ListBoxItem" BasedOn="{StaticResource ListRow}"/></ListBox.ItemContainerStyle></ListBox><StackPanel x:Name="AppsEmpty" VerticalAlignment="Center" HorizontalAlignment="Center" Visibility="Collapsed"><Path Data="{StaticResource IconEmpty}" Style="{DynamicResource IconGlyph}" Width="30" Height="30" Stroke="{DynamicResource TextMuted}"/><TextBlock Text="No apps added" Foreground="{DynamicResource TextSecondary}" FontSize="12" Margin="0,8,0,0"/></StackPanel></Grid>
                 </Grid>
+            </Border>
+        </Grid>
+        <!-- This is deliberately an in-window overlay, rather than a WPF Popup.
+             Popup creates a second layered HWND, which made switch animations
+             stutter on some GPU/driver combinations. -->
+        <Grid Grid.RowSpan="2" Panel.ZIndex="10">
+            <Border x:Name="RecoveryFlyoutBorder" Width="210" Padding="6" Margin="18,44,0,0"
+                    HorizontalAlignment="Left" VerticalAlignment="Top" Visibility="Collapsed"
+                    IsHitTestVisible="True" Background="#111111" BorderBrush="#333333" BorderThickness="1"
+                    CornerRadius="8" MouseEnter="RecoveryFlyout_MouseEnter" MouseLeave="RecoveryFlyout_MouseLeave">
+                <StackPanel MinWidth="150">
+                    <TextBlock Text="Restore method" Foreground="{DynamicResource TextMuted}" FontSize="11" Margin="10,4,10,5"/>
+                    <Button Style="{DynamicResource FlyoutItem}" Click="RecoveryMethod_Click" Tag="Stable">
+                        <Button.ToolTip><TextBlock MaxWidth="330" TextWrapping="Wrap" Text="Recommended and most tested. Every 400 ms, FSRestore checks selected apps and restores a damaged fullscreen window to the monitor's current work area after the game loses focus."/></Button.ToolTip>
+                        <Grid><TextBlock Text="Stable" VerticalAlignment="Center"/><Path x:Name="StableMethodCheck" Data="{StaticResource IconCheck}" Style="{DynamicResource IconGlyph}" Stroke="{DynamicResource Success}" Width="15" Height="15" HorizontalAlignment="Right"/></Grid>
+                    </Button>
+                    <Button Style="{DynamicResource FlyoutItem}" Click="RecoveryMethod_Click" Tag="Snapshot">
+                        <Button.ToolTip><TextBlock MaxWidth="330" TextWrapping="Wrap" Text="Experimental. Before a game takes focus, FSRestore saves the app's exact position and size, then restores that saved rectangle. Use it only when the driver reports an incorrect work area after leaving a game."/></Button.ToolTip>
+                        <Grid><TextBlock Text="Saved layout" VerticalAlignment="Center"/><Path x:Name="SnapshotMethodCheck" Data="{StaticResource IconCheck}" Style="{DynamicResource IconGlyph}" Stroke="{DynamicResource Success}" Width="15" Height="15" HorizontalAlignment="Right"/></Grid>
+                    </Button>
+                    <Button Style="{DynamicResource FlyoutItem}" Click="RecoveryMethod_Click" Tag="EventDriven">
+                        <Button.ToolTip><TextBlock MaxWidth="330" TextWrapping="Wrap" Text="No constant background polling. Reacts to Windows foreground and display-change events, repairs immediately, then retries every 100 ms for up to 1.2 seconds while NVIDIA or Windows returns the desktop resolution."/></Button.ToolTip>
+                        <Grid><TextBlock Text="Event-driven" VerticalAlignment="Center"/><Path x:Name="EventMethodCheck" Data="{StaticResource IconCheck}" Style="{DynamicResource IconGlyph}" Stroke="{DynamicResource Success}" Width="15" Height="15" HorizontalAlignment="Right"/></Grid>
+                    </Button>
+                    <Border Margin="6,7,6,1" Padding="4,7,4,1" BorderBrush="#292929" BorderThickness="0,1,0,0">
+                        <Grid Height="27">
+                            <TextBlock Text="Run at startup" Foreground="{DynamicResource TextSecondary}" FontSize="12" VerticalAlignment="Center"/>
+                            <ToggleButton x:Name="StartupToggle" Style="{DynamicResource Switch}" Click="StartupToggle_Click" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                        </Grid>
+                    </Border>
+                </StackPanel>
             </Border>
         </Grid>
         <Grid x:Name="ModalHost" Grid.RowSpan="2" Visibility="Collapsed" Background="{DynamicResource Overlay}" MouseLeftButtonDown="ModalHost_Click">

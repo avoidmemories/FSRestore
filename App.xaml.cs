@@ -30,6 +30,11 @@ public partial class App : Application
 
     protected override void OnStartup(StartupEventArgs e)
     {
+        // Tooltips use their own native popup. Disable Windows' fade animation
+        // globally so a hint always appears fully rendered on the first hover.
+        Resources[SystemParameters.ToolTipPopupAnimationKey] =
+            System.Windows.Controls.Primitives.PopupAnimation.None;
+
         AppDomain.CurrentDomain.UnhandledException += (_, args) =>
         {
             MessageBox.Show(args.ExceptionObject?.ToString() ?? "Unknown fatal error",
@@ -119,6 +124,7 @@ public partial class App : Application
         {
             Enabled = Settings.Enabled,
             RunAtStartup = Settings.RunAtStartup,
+            RecoveryMethod = Settings.RecoveryMethod,
             GameProcesses = [.. Settings.GameProcesses],
             TargetProcesses = [.. Settings.TargetProcesses],
             KnownProcessPaths = new Dictionary<string, string>(Settings.KnownProcessPaths, StringComparer.OrdinalIgnoreCase),
@@ -135,7 +141,7 @@ public partial class App : Application
     }
 
     internal void ApplyGuardian() =>
-        Guardian.Configure(Settings.GameProcesses, Settings.TargetProcesses, Settings.Enabled);
+        Guardian.Configure(Settings.GameProcesses, Settings.TargetProcesses, Settings.Enabled, Settings.RecoveryMethod);
 
     /// <summary>Called when the window hides itself into the tray.</summary>
     internal void NotifyHidden()
